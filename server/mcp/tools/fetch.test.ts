@@ -217,6 +217,16 @@ describe("fetch", () => {
     } while (offset !== undefined);
     expect(pages).toBeGreaterThan(1);
     expect(text).toBe(`## First\n\n${body}`);
+    for (const invalid of [text.indexOf("😀") + 1, text.length + 1]) {
+      const res = await callMcpTool(server, accessToken, "fetch", {
+        ...section,
+        offset: invalid,
+      });
+      expect(res?.result?.isError).toBe(true);
+      expect(res?.result?.content?.[0].text).toContain(
+        "Invalid section offset"
+      );
+    }
   });
 
   it("recognizes a toggle heading and preserves its body", async () => {

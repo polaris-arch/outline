@@ -135,6 +135,15 @@ async function fetchDocumentSection(
   const markdown = await DocumentHelper.toMarkdown(
     doc.cut(heading.from, end?.from).toJSON()
   );
+  const preceding = markdown.codePointAt(range.offset - 1);
+  if (
+    range.offset > markdown.length ||
+    (preceding !== undefined && preceding > 0xffff)
+  ) {
+    return error(
+      "Invalid section offset. Continue with nextOffset from the previous response."
+    );
+  }
   const { text, ...pagination } = paginateText(markdown, range);
   return {
     content: [
