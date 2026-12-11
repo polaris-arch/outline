@@ -1,3 +1,4 @@
+import type { Node } from "prosemirror-model";
 import { z } from "zod";
 import type { McpServer, CallToolResult } from "@modelcontextprotocol/server";
 import {
@@ -5,6 +6,7 @@ import {
   Collection,
   Document,
   Template,
+  type Team,
   User,
 } from "@server/models";
 import { authorize, can } from "@server/policies";
@@ -12,6 +14,7 @@ import { AuthorizationError } from "@server/errors";
 import { presentNavigationNode, presentUser } from "@server/presenters";
 import { DocumentHelper } from "@server/models/helpers/DocumentHelper";
 import AuthenticationHelper from "@shared/helpers/AuthenticationHelper";
+import { ProsemirrorHelper } from "@shared/utils/ProsemirrorHelper";
 import { TextHelper } from "@shared/utils/TextHelper";
 import { presentCollection } from "./collections";
 import { presentDocument } from "./documents";
@@ -58,6 +61,89 @@ function paginateText(
   return {
     text: page,
     ...(end < text.length && { nextOffset: end, textLength: text.length }),
+  };
+}
+
+/**
+ * Lists document-level headings or reads through the next heading of equal or
+ * higher rank. The block index distinguishes duplicate titles and the revision
+ * prevents an edit from redirecting a section reference to a different block.
+ */
+async function fetchDocumentSection(
+  document: Document,
+  team: Team,
+  scope: "outline" | "section",
+  sectionId: string | undefined,
+  range: { offset: number; limit: number }
+): Promise<CallToolResult> {
+  const doc = DocumentHelper.toProsemirror(document);
+  const headings: {
+    sectionId: string;
+    level: number;
+    from: number;
+    node: Node;
+  }[] = [];
+  doc.forEach((block, from, index) => {
+    const node =
+      block.type.name === "container_toggle" ? block.firstChild : block;
+    if (node?.type.name === "heading") {
+      headings.push({
+        sectionId: `${document.id}:${document.revisionCount}:${index}`,
+        level: node.attrs.level,
+        from,
+        node,
+      });
+    }
+  });
+  const metadata = {
+    document: pathToUrl(team, {
+      id: document.id,
+      title: document.title,
+      url: document.path,
+      revision: document.revisionCount,
+    }),
+    scope,
+  };
+
+  if (scope === "outline") {
+    const end = range.offset + Math.min(range.limit, 100);
+    return success({
+      ...metadata,
+      headings: headings
+        .slice(range.offset, end)
+        .map(({ sectionId, level, node }) => ({
+          sectionId,
+          level,
+          title: ProsemirrorHelper.toPlainText(node),
+        })),
+      ...(end < headings.length && { nextOffset: end }),
+    });
+  }
+
+  const start = headings.findIndex(
+    (heading) => heading.sectionId === sectionId
+  );
+  if (start === -1) {
+    return error(
+      "Unknown section in this document revision. Fetch its outline again."
+    );
+  }
+  const heading = headings[start];
+  const end = headings
+    .slice(start + 1)
+    .find((next) => next.level <= heading.level);
+  const markdown = await DocumentHelper.toMarkdown(
+    doc.cut(heading.from, end?.from).toJSON()
+  );
+  const { text, ...pagination } = paginateText(markdown, range);
+  return {
+    content: [
+      {
+        type: "text",
+        text: JSON.stringify({ ...metadata, sectionId, ...pagination }),
+      },
+      { type: "text", text },
+    ],
   };
 }
 
@@ -149,13 +235,25 @@ export function fetchTool(server: McpServer, scopes: string[]) {
           .describe(
             'The unique identifier or URL. For users, "current_user" returns the authenticated user.'
           ),
+        scope: z
+          .enum(["full", "outline", "section"])
+          .optional()
+          .describe(
+            'For documents, return the full markdown (default), a directory of headings ("outline"), or one heading and its subsections ("section"). For the directory, offset and limit count headings, up to 100 per page.'
+          ),
+        sectionId: z
+          .string()
+          .optional()
+          .describe(
+            'Required with scope "section". Use a sectionId from the current document outline, including when continuing with nextOffset.'
+          ),
         offset: z.coerce
           .number()
           .int()
           .min(0)
           .default(0)
           .describe(
-            "For documents and templates, the character offset to start reading text from. Use nextOffset from the previous response. Defaults to 0."
+            "Start reading at this offset. Use nextOffset from the previous response. Counts headings for outline pages and text positions for markdown. Defaults to 0."
           ),
         limit: z.coerce
           .number()
@@ -164,14 +262,24 @@ export function fetchTool(server: McpServer, scopes: string[]) {
           .max(100_000)
           .default(DEFAULT_TEXT_LIMIT)
           .describe(
-            `For documents and templates, the maximum number of text characters to return. Defaults to ${DEFAULT_TEXT_LIMIT}, max 100000.`
+            `Maximum characters of markdown (default ${DEFAULT_TEXT_LIMIT}, max 100000), or headings in an outline (up to 100).`
           ),
       }),
     },
-    withTracing("fetch", async ({ resource, id: rawId, ...range }, extra) => {
+    withTracing("fetch", async (input, extra) => {
+      const { resource, id: rawId, scope, sectionId, ...range } = input;
       try {
         const actor = getActorFromContext(extra);
         const id = extractId(rawId);
+
+        if (scope && resource !== "document") {
+          return error("scope is only available for documents.");
+        }
+        if ((scope === "section") !== (sectionId !== undefined)) {
+          return error(
+            'Provide a sectionId only when reading a document with scope "section".'
+          );
+        }
 
         switch (resource) {
           case "document": {
@@ -181,6 +289,16 @@ export function fetchTool(server: McpServer, scopes: string[]) {
             });
 
             authorize(actor, "read", document);
+
+            if (scope === "outline" || scope === "section") {
+              return await fetchDocumentSection(
+                document,
+                actor.team,
+                scope,
+                sectionId,
+                range
+              );
+            }
 
             const [{ text, ...attributes }, breadcrumb, shareUrl] =
               await Promise.all([

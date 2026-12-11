@@ -115,6 +115,222 @@ describe("fetch", () => {
     expect(res!.result!.content![1].text).toContain("Hello");
   });
 
+  it("reads one section and its subsections from a long document", async () => {
+    const { user, accessToken } = await buildOAuthUser();
+    const target =
+      "## Rollback\n\nRestore the previous build.\n\n### Verify\n\nCheck **health**.";
+    const document = await buildDocument({
+      teamId: user.teamId,
+      userId: user.id,
+      title: "Operations runbook",
+      text: [
+        "## Setup",
+        "Review the environment before rollout. ".repeat(1500).trimEnd(),
+        target,
+        "## Rollback",
+        "Instructions for another environment.",
+      ].join("\n\n"),
+    });
+    const fetch = (input: Record<string, unknown>) =>
+      callMcpTool(server, accessToken, "fetch", {
+        resource: "document",
+        id: document.id,
+        ...input,
+      });
+
+    const outline = await fetch({ scope: "outline" });
+    expect(outline?.result?.content).toHaveLength(1);
+    const directory = JSON.parse(outline!.result!.content![0].text!);
+    expect(directory.headings.map((h: { title: string }) => h.title)).toEqual([
+      "Setup",
+      "Rollback",
+      "Verify",
+      "Rollback",
+    ]);
+    const sectionId = directory.headings[1].sectionId;
+    expect(sectionId).not.toBe(directory.headings[3].sectionId);
+    const section = await fetch({ scope: "section", sectionId });
+    expect(section?.result?.content?.[1].text).toBe(target);
+    expect(JSON.parse(section!.result!.content![0].text!)).toMatchObject({
+      sectionId,
+      document: { id: document.id, revision: document.revisionCount },
+    });
+
+    const next = await fetch({ scope: "outline", limit: 2 });
+    const first = JSON.parse(next!.result!.content![0].text!);
+    const remaining = await fetch({
+      scope: "outline",
+      limit: 2,
+      offset: first.nextOffset,
+    });
+    expect([
+      ...first.headings,
+      ...JSON.parse(remaining!.result!.content![0].text!).headings,
+    ]).toEqual(directory.headings);
+
+    let markdown = "";
+    let offset: number | undefined = 0;
+    do {
+      const page = await fetch({
+        scope: "section",
+        sectionId,
+        limit: 13,
+        offset,
+      });
+      markdown += page!.result!.content![1].text;
+      offset = JSON.parse(page!.result!.content![0].text!).nextOffset;
+    } while (offset !== undefined);
+    expect(markdown).toBe(target);
+  });
+
+  it("reads headings from legacy markdown and continues a section at the default page limit", async () => {
+    const { user, accessToken } = await buildOAuthUser();
+    const body = "😀".repeat(16_500);
+    const document = await buildDocument({
+      teamId: user.teamId,
+      userId: user.id,
+      content: null,
+      text: `## First\n\n${body}\n\n## Next`,
+    });
+    const params = { resource: "document", id: document.id };
+    const outline = await callMcpTool(server, accessToken, "fetch", {
+      ...params,
+      scope: "outline",
+    });
+    const [{ sectionId }] = JSON.parse(
+      outline!.result!.content![0].text!
+    ).headings;
+    const section = { ...params, scope: "section", sectionId };
+    let text = "";
+    let offset: number | undefined = 0;
+    let pages = 0;
+    do {
+      const page = await callMcpTool(server, accessToken, "fetch", {
+        ...section,
+        offset,
+      });
+      const part = page!.result!.content![1].text!;
+      expect(part.isWellFormed()).toBe(true);
+      text += part;
+      offset = JSON.parse(page!.result!.content![0].text!).nextOffset;
+      pages++;
+    } while (offset !== undefined);
+    expect(pages).toBeGreaterThan(1);
+    expect(text).toBe(`## First\n\n${body}`);
+  });
+
+  it("recognizes a toggle heading and preserves its body", async () => {
+    const { user, accessToken } = await buildOAuthUser();
+    const document = await buildDocument({
+      teamId: user.teamId,
+      userId: user.id,
+      content: {
+        type: "doc",
+        content: [
+          {
+            type: "container_toggle",
+            content: [
+              {
+                type: "heading",
+                attrs: { level: 2 },
+                content: [{ type: "text", text: "Details" }],
+              },
+              {
+                type: "paragraph",
+                content: [{ type: "text", text: "Hidden body" }],
+              },
+            ],
+          },
+          {
+            type: "heading",
+            attrs: { level: 2 },
+            content: [{ type: "text", text: "Another section" }],
+          },
+        ],
+      },
+    });
+    const params = { resource: "document", id: document.id };
+    const outline = await callMcpTool(server, accessToken, "fetch", {
+      ...params,
+      scope: "outline",
+    });
+    const [heading] = JSON.parse(outline!.result!.content![0].text!).headings;
+    expect(heading.title).toBe("Details");
+    const section = await callMcpTool(server, accessToken, "fetch", {
+      ...params,
+      scope: "section",
+      sectionId: heading.sectionId,
+    });
+    const part = section!.result!.content![1].text!;
+    expect(part).toContain("Hidden body");
+    expect(part).not.toContain("Another section");
+  });
+
+  it("rejects foreign and stale section references", async () => {
+    const { user, accessToken } = await buildOAuthUser();
+    const fields = {
+      teamId: user.teamId,
+      userId: user.id,
+      text: "## Start\n\nFirst steps",
+    };
+    const document = await buildDocument(fields);
+    const other = await buildDocument(fields);
+    const outline = await callMcpTool(server, accessToken, "fetch", {
+      resource: "document",
+      id: document.id,
+      scope: "outline",
+    });
+    const [{ sectionId }] = JSON.parse(
+      outline!.result!.content![0].text!
+    ).headings;
+    await callMcpTool(server, accessToken, "update_document", {
+      id: document.id,
+      text: "## New section",
+    });
+
+    for (const id of [other.id, document.id]) {
+      const result = await callMcpTool(server, accessToken, "fetch", {
+        resource: "document",
+        id,
+        scope: "section",
+        sectionId,
+      });
+      expect(result?.result?.isError).toBe(true);
+      expect(result?.result?.content?.[0].text).toContain(
+        "Fetch its outline again"
+      );
+    }
+  });
+
+  it.each(["outline", "section"])(
+    "requires read access for the %s scope",
+    async (scope) => {
+      const { user, accessToken } = await buildOAuthUser();
+      const author = await buildUser({ teamId: user.teamId });
+      const collection = await buildCollection({
+        teamId: author.teamId,
+        userId: author.id,
+        permission: null,
+      });
+      const document = await buildDocument({
+        teamId: author.teamId,
+        userId: author.id,
+        collectionId: collection.id,
+        text: "## Private heading",
+      });
+      const res = await callMcpTool(server, accessToken, "fetch", {
+        resource: "document",
+        id: document.id,
+        scope,
+        ...(scope === "section" && {
+          sectionId: `${document.id}:${document.revisionCount}:0`,
+        }),
+      });
+      expect(res?.result?.isError).toBe(true);
+      expect(JSON.stringify(res?.result)).not.toContain("Private heading");
+    }
+  );
+
   it("returns the public share url for a shared document", async () => {
     const { user, accessToken } = await buildOAuthUser();
     const collection = await buildCollection({
