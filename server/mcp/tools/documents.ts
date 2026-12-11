@@ -689,6 +689,12 @@ export function documentTools(server: McpServer, scopes: string[]) {
             .describe(
               'How to apply the text update. "replace" (default) replaces the entire document content. "append" adds text to the end. "prepend" adds text to the beginning. "patch" finds the exact markdown specified in findText and replaces only that portion, preserving the rest of the document including any rich formatting that cannot be represented in markdown.'
             ),
+          responseMode: z
+            .enum(["default", "receipt"])
+            .optional()
+            .describe(
+              'Use "receipt" to return only the saved document ID, URL, and revision. By default a patch returns the updated markdown.'
+            ),
           findText: optionalString().describe(
             'Required when editMode is "patch". The exact markdown substring to find in the document. This should be copied verbatim from the document\'s existing markdown content. The first occurrence will be replaced with the text parameter. Can span multiple blocks (paragraphs, headings, etc).'
           ),
@@ -730,7 +736,8 @@ export function documentTools(server: McpServer, scopes: string[]) {
             ),
         }),
       },
-      withTracing("update_document", async (input, context) => {
+      withTracing("update_document", async (args, context) => {
+        const { responseMode, ...input } = args;
         try {
           if (
             (input.editMode === undefined ||
@@ -833,6 +840,17 @@ export function documentTools(server: McpServer, scopes: string[]) {
             return error(
               "The update resulted in no changes to the document. Ensure at least one field is provided and differs from the current document."
             );
+          }
+
+          if (responseMode === "receipt") {
+            return success({
+              success: true,
+              document: pathToUrl(user.team, {
+                id: updated.id,
+                url: updated.path,
+                revision: updated.revisionCount,
+              }),
+            });
           }
 
           // A patch only rewrites part of the document, so the resulting

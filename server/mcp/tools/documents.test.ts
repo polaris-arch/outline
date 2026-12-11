@@ -994,29 +994,73 @@ describe("update_document", () => {
     expect(document.text).toContain("Updated content");
   });
 
-  it("returns the resulting content when patching", async () => {
-    const { user, accessToken } = await buildOAuthUser();
-    const collection = await buildCollection({
-      teamId: user.teamId,
-      userId: user.id,
-    });
-    const document = await buildDocument({
-      teamId: user.teamId,
-      userId: user.id,
-      collectionId: collection.id,
-      text: "the original sentence",
-    });
+  it.each([undefined, "receipt"])(
+    "returns the requested patch response (%s) after saving the same edit",
+    async (responseMode) => {
+      const { user, accessToken } = await buildOAuthUser();
+      const collection = await buildCollection({
+        teamId: user.teamId,
+        userId: user.id,
+      });
+      const body = "Keep this runbook paragraph unchanged. ".repeat(1000);
+      const document = await buildDocument({
+        teamId: user.teamId,
+        userId: user.id,
+        collectionId: collection.id,
+        title: "Operations runbook",
+        text: `Original sentence.\n\n${body.trimEnd()}`,
+      });
+      const previousRevision = document.revisionCount;
+      const res = await callMcpTool(server, accessToken, "update_document", {
+        id: document.id,
+        editMode: "patch",
+        findText: "Original",
+        text: "Updated",
+        responseMode,
+      });
 
-    const res = await callMcpTool(server, accessToken, "update_document", {
-      id: document.id,
-      editMode: "patch",
-      findText: "original",
-      text: "patched",
-    });
+      expect(res?.result?.isError).toBeUndefined();
+      await document.reload();
+      expect(document.text).toEqual(`Updated sentence.\n\n${body.trimEnd()}`);
+      expect(document.revisionCount).toBe(previousRevision + 1);
+      const content = res?.result?.content;
+      if (responseMode === "receipt") {
+        expect(content).toHaveLength(1);
+        expect(JSON.parse(content?.[0].text ?? "{}")).toEqual({
+          success: true,
+          document: {
+            id: document.id,
+            url: expect.stringMatching(/^https?:\/\//),
+            revision: document.revisionCount,
+          },
+        });
+      } else {
+        expect(content).toHaveLength(2);
+        expect(content?.[1].text).toContain(document.text);
+      }
+    }
+  );
 
-    expect(res?.result?.isError).toBeUndefined();
-    expect(res?.result?.content?.[1]?.text).toContain("the patched sentence");
-  });
+  it.each([{ editMode: "patch", findText: "absent", text: "replacement" }, {}])(
+    "does not issue a receipt for a failed update",
+    async (fields) => {
+      const { user, accessToken } = await buildOAuthUser();
+      const document = await buildDocument({
+        teamId: user.teamId,
+        userId: user.id,
+      });
+      const { revisionCount } = document;
+      const res = await callMcpTool(server, accessToken, "update_document", {
+        id: document.id,
+        responseMode: "receipt",
+        ...fields,
+      });
+
+      expect(res?.result?.isError).toBe(true);
+      await document.reload();
+      expect(document.revisionCount).toBe(revisionCount);
+    }
+  );
 
   it("errors when no fields are provided to update", async () => {
     const { user, accessToken } = await buildOAuthUser();
